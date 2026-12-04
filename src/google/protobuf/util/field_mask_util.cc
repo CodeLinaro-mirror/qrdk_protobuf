@@ -189,10 +189,13 @@ class FieldMaskTree {
 
   // Remove a path from the tree.
   // If the path is a sub-path of an existing field path in the tree, it means
-  // we need remove the existing field path and add all sub-paths except
-  // specified path. If the path matches an existing node in the tree, this node
-  // will be moved.
-  void RemovePath(absl::string_view path, const Descriptor* descriptor);
+  // we need to remove the existing field path and add all sub-paths except the
+  // specified path (up to kMaxSubtractExpansionDepth total segments; deeper
+  // sub-paths leave the existing wildcard leaf unchanged and return false). If
+  // the path matches an existing node in the tree, this node will be removed.
+  // Returns false if wildcard expansion was skipped due to the depth limit,
+  // and true otherwise.
+  bool RemovePath(absl::string_view path, const Descriptor* descriptor);
 
   // Calculate the intersection of this tree with `other` and add all resulting
   // field paths into `out`.
@@ -402,17 +405,22 @@ void FieldMaskTree::AddPath(absl::string_view path) {
   }
 }
 
-void FieldMaskTree::RemovePath(absl::string_view path,
+// Bounds wildcard leaf expansion in RemovePath to match Protobuf's default
+// recursion limit of 100, keeping worst-case sibling expansion linear in input
+// size on cyclic schemas.
+constexpr size_t kMaxSubtractExpansionDepth = 100;
+
+bool FieldMaskTree::RemovePath(absl::string_view path,
                                const Descriptor* descriptor) {
   if (root_.children.empty()) {
     // Nothing to be removed from an empty tree. We shortcut it here so an empty
     // tree won't be interpreted as a field mask containing all fields by the
     // code below.
-    return;
+    return true;
   }
   std::vector<absl::string_view> parts = absl::StrSplit(path, '.');
   if (parts.empty()) {
-    return;
+    return true;
   }
   // Validate the entire path up front and collect each segment's descriptor
   // before mutating the tree, so invalid paths never expand wildcard leaves.
@@ -426,7 +434,7 @@ void FieldMaskTree::RemovePath(absl::string_view path,
         (field_descriptor->cpp_type() != FieldDescriptor::CPPTYPE_MESSAGE &&
          i != parts.size() - 1)) {
       // Invalid path.
-      return;
+      return true;
     }
     current_descriptor = field_descriptor->message_type();
   }
@@ -436,13 +444,16 @@ void FieldMaskTree::RemovePath(absl::string_view path,
   for (size_t i = 0; i < parts.size(); ++i) {
     nodes[i] = node;
     if (node->children.empty()) {
+      if (parts.size() > kMaxSubtractExpansionDepth) {
+        return false;
+      }
       for (int j = 0; j < descriptors[i]->field_count(); ++j) {
         node->children[descriptors[i]->field(j)->name()] =
             std::make_unique<Node>();
       }
     }
     auto it = node->children.find(parts[i]);
-    if (it == node->children.end()) return;
+    if (it == node->children.end()) return true;
     node = it->second.get();
   }
   // Remove path.
@@ -452,6 +463,7 @@ void FieldMaskTree::RemovePath(absl::string_view path,
       break;
     }
   }
+  return true;
 }
 
 void FieldMaskTree::IntersectToFieldMask(const FieldMaskTree& other,
@@ -665,20 +677,24 @@ void FieldMaskUtil::Intersect(const FieldMask& mask1, const FieldMask& mask2,
   tree1.IntersectToFieldMask(tree2, out);
 }
 
-void FieldMaskUtil::Subtract(const Descriptor* descriptor,
+bool FieldMaskUtil::Subtract(const Descriptor* descriptor,
                              const FieldMask& mask1, const FieldMask& mask2,
                              FieldMask* out) {
   if (mask1.paths().empty()) {
     out->Clear();
-    return;
+    return true;
   }
   FieldMaskTree tree;
   tree.MergeFromFieldMask(mask1);
+  bool ok = true;
   for (int i = 0; i < mask2.paths_size(); ++i) {
-    tree.RemovePath(mask2.paths(i), descriptor);
+    if (!tree.RemovePath(mask2.paths(i), descriptor)) {
+      ok = false;
+    }
   }
   out->Clear();
   tree.MergeToFieldMask(out);
+  return ok;
 }
 
 bool FieldMaskUtil::IsPathInFieldMask(absl::string_view path,
